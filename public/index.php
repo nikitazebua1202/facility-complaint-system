@@ -7,38 +7,52 @@ require_once __DIR__ . '/../includes/layout.php';
 
 $user = require_login($pdo);
 $currentUserId = (int) $user['id'];
-$role = (string) ($user['role'] ?? 'student');
+$role = (string) ($user['role'] ?? 'reporter');
 
 $defaultViewByRole = [
-    'student'          => 'my',
-    'lecturer'         => 'my',
-    'staff'            => 'my',
+    'reporter'         => 'my',
     'facilities_staff' => 'console',
     'field_technician' => 'tech',
 ];
 
-$allowedView = $defaultViewByRole[$role] ?? 'my';
-$requestedView = trim((string) ($_GET['view'] ?? ''));
+// Views each role may open. The first entry is the default landing view.
+// Facilities Staff can also open the Technician view (read-only monitoring of all technicians' tasks).
+$allowedViewsByRole = [
+    'facilities_staff' => ['console', 'tech'],
+];
+$defaultView = $defaultViewByRole[$role] ?? 'my';
+$allowedViews = $allowedViewsByRole[$role] ?? [$defaultView];
+$requestedView = trim((string) ($_GET['view'] ?? ($_POST['view'] ?? '')));
 
-if ($requestedView !== '' && $requestedView !== $allowedView) {
+if ($requestedView !== '' && !in_array($requestedView, $allowedViews, true)) {
     header('Location: index.php');
     exit;
 }
 
-$viewTab = $allowedView;
+$viewTab = $requestedView !== '' ? $requestedView : $defaultView;
 $isReporter = ($viewTab === 'my');
 $isFacilities = ($viewTab === 'console');
 $isTechnician = ($viewTab === 'tech');
+// Facilities Staff looking at the Technician view: sees every technician's tasks, cannot resolve them.
+$isTechMonitor = ($isTechnician && is_console_role($role));
 
-$buildingFilter = trim((string) ($_GET['building'] ?? ''));
-$statusFilter = trim((string) ($_GET['status'] ?? ''));
-$searchQuery = trim((string) ($_GET['q'] ?? ''));
+// Console filters (keyword, building, status, priority, category, submission date)
+$consoleFilters = console_filters_from_request($_GET);
+$qFilter = $consoleFilters['q'];
+$buildingFilter = $consoleFilters['building'];
+$statusFilter = $consoleFilters['status'];
+$priorityFilter = $consoleFilters['priority'];
+$categoryFilter = $consoleFilters['category'];
+$fromFilter = $consoleFilters['from'];
+$toFilter = $consoleFilters['to'];
+const CONSOLE_PAGE_SIZE = 15;
+$page = isset($_GET['page']) && ctype_digit((string) $_GET['page']) ? max(1, (int) $_GET['page']) : 1;
+$techFilter = isset($_GET['tech']) && ctype_digit((string) $_GET['tech']) ? (int) $_GET['tech'] : 0;
 $selectedId = isset($_GET['ticket_id']) ? (int) $_GET['ticket_id'] : 0;
 $showFilterBar = isset($_GET['filter']) && $_GET['filter'] === '1';
 
-$allStatuses = ['Open', 'In Review', 'Invalid', 'Assigned', 'In Progress', 'Resolved', 'Closed'];
-$validProcessStatuses = ['Assigned', 'In Review', 'In Progress', 'Resolved', 'Closed'];
-$allowedPriorities = ['Low', 'Medium', 'High', 'Critical'];
+$allStatuses = ['Open', 'In Review', 'Invalid', 'In Progress', 'Resolved', 'Closed'];
+$allCategories = ticket_categories();
 
 $techStmt = $pdo->query("SELECT id, full_name FROM users WHERE role = 'field_technician' ORDER BY full_name ASC");
 $technicians = $techStmt->fetchAll();
@@ -46,7 +60,14 @@ $technicians = $techStmt->fetchAll();
 $panelErrors = [];
 $panelSuccess = '';
 
-// Reporter soft-delete (only allowed while still in review / not yet validated or invalidated)
+// PB-13: reporter dismisses the "ticket resolved" notification
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['dismiss_resolved']) && $isReporter) {
+    dismiss_resolved_notification($pdo, $currentUserId);
+    header('Location: index.php');
+    exit;
+}
+
+// Reporter soft-delete (allowed while the ticket is still Open or In Review)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['delete_my_ticket'])) {
     if (!$isReporter) {
         $panelErrors[] = 'Only the reporter can delete their own request.';
@@ -71,8 +92,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['delete_my_ticket'])) 
                 $panelErrors[] = 'Request not found.';
             } elseif (!empty($targetTicket['deleted_at'])) {
                 $panelErrors[] = 'This report has already been deleted.';
-            } elseif ($targetTicket['is_valid_report'] !== null || !in_array((string) $targetTicket['status'], ['Open', 'In Review'], true)) {
-                $panelErrors[] = 'Reports that have already been reviewed (Valid/Invalid) can no longer be deleted.';
+            } elseif (!ticket_is_deletable($targetTicket)) {
+                $panelErrors[] = 'Only reports with status Open or In Review can be deleted.';
             } else {
                 $delStmt = $pdo->prepare('UPDATE tickets SET deleted_at = NOW() WHERE id = :id AND reporter_id = :uid');
                 $delStmt->execute([
@@ -85,125 +106,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['delete_my_ticket'])) 
     }
 }
 
-// Technician task completion (only allowed for field_technician on non-deleted valid tickets)
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['mark_resolved_ticket'])) {
-    if (!$isTechnician) {
-        $panelErrors[] = 'Only Field Technicians can mark tasks as resolved.';
-    } else {
-        $resolveId = (int) ($_POST['ticket_id'] ?? 0);
-        $selectedId = $resolveId;
-        if ($resolveId > 0) {
-            $stmtResolve = $pdo->prepare("UPDATE tickets SET status = 'Resolved' WHERE id = :id AND is_valid_report = 1 AND deleted_at IS NULL");
-            $stmtResolve->execute(['id' => $resolveId]);
-            $panelSuccess = 'Task status updated to Resolved.';
-        }
-    }
-}
-
-// Facilities Console conditional gate update (blocked if ticket was deleted by reporter)
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['quick_update_ticket'])) {
-    if (!$isFacilities) {
-        $panelErrors[] = 'Only Facilities Staff can process and update tickets.';
-    } else {
-        $postTicketId = (int) ($_POST['ticket_id'] ?? 0);
-        $selectedId = $postTicketId;
-
-        $isValidInput = trim((string) ($_POST['is_valid_report'] ?? ''));
-        $priorityInput = trim((string) ($_POST['priority'] ?? ''));
-        $assignedToInput = trim((string) ($_POST['assigned_to'] ?? ''));
-        $statusInput = trim((string) ($_POST['status'] ?? ''));
-        $noteInput = trim((string) ($_POST['resolution_note'] ?? ''));
-
-        if ($postTicketId <= 0) {
-            $panelErrors[] = 'No ticket selected.';
-        } else {
-            $chkDelStmt = $pdo->prepare('SELECT deleted_at FROM tickets WHERE id = :id LIMIT 1');
-            $chkDelStmt->execute(['id' => $postTicketId]);
-            $chkDelRow = $chkDelStmt->fetch();
-            if ($chkDelRow && !empty($chkDelRow['deleted_at'])) {
-                $panelErrors[] = 'This report was deleted by the reporter and can no longer be viewed or processed.';
-            }
-        }
-
-        if (empty($panelErrors) && $isValidInput !== '1' && $isValidInput !== '0') {
-            $panelErrors[] = 'Please select whether the report is Valid or Invalid.';
-        }
-
-        $noteDb = $noteInput !== '' ? $noteInput : null;
-
-        if (empty($panelErrors) && $isValidInput === '0') {
-            $upd = $pdo->prepare(
-                'UPDATE tickets
-                 SET is_valid_report = 0,
-                     priority = NULL,
-                     assigned_to = NULL,
-                     status = :status,
-                     resolution_note = :resolution_note
-                 WHERE id = :id AND deleted_at IS NULL'
-            );
-            $upd->execute([
-                'status'          => 'Invalid',
-                'resolution_note' => $noteDb,
-                'id'              => $postTicketId,
-            ]);
-            $panelSuccess = 'Ticket review saved successfully.';
-        } elseif (empty($panelErrors) && $isValidInput === '1') {
-            if (!in_array($priorityInput, $allowedPriorities, true)) {
-                $panelErrors[] = 'Priority is required for a valid report.';
-            }
-            if ($assignedToInput === '' || !ctype_digit($assignedToInput)) {
-                $panelErrors[] = 'Assign Technician / PIC is required for a valid report.';
-            }
-            if (!in_array($statusInput, $validProcessStatuses, true)) {
-                $panelErrors[] = 'Status is required for a valid report.';
-            }
-
-            if (empty($panelErrors)) {
-                $upd = $pdo->prepare(
-                    'UPDATE tickets
-                     SET is_valid_report = 1,
-                         priority = :priority,
-                         assigned_to = :assigned_to,
-                         status = :status,
-                         resolution_note = :resolution_note
-                     WHERE id = :id AND deleted_at IS NULL'
-                );
-                $upd->execute([
-                    'priority'        => $priorityInput,
-                    'assigned_to'     => (int) $assignedToInput,
-                    'status'          => $statusInput,
-                    'resolution_note' => $noteDb,
-                    'id'              => $postTicketId,
-                ]);
-                $panelSuccess = 'Ticket review saved successfully.';
-            }
-        }
-    }
-}
-
 // Facilities Console stats (exclude soft-deleted reports from active counters)
-$consoleStats = ['total_tickets' => 0, 'open_tickets' => 0, 'active_tickets' => 0, 'resolved_tickets' => 0, 'high_priority_tickets' => 0];
+$consoleStats = ['total_tickets' => 0, 'open_tickets' => 0, 'active_tickets' => 0, 'resolved_tickets' => 0, 'closed_tickets' => 0, 'high_priority_tickets' => 0];
 if ($isFacilities) {
     $consoleStatsStmt = $pdo->query(
         "SELECT
             COUNT(*) AS total_tickets,
             SUM(CASE WHEN deleted_at IS NULL AND status = 'Open' THEN 1 ELSE 0 END) AS open_tickets,
-            SUM(CASE WHEN deleted_at IS NULL AND status IN ('In Review', 'Assigned', 'In Progress') THEN 1 ELSE 0 END) AS active_tickets,
+            SUM(CASE WHEN deleted_at IS NULL AND status IN ('In Review', 'In Progress') THEN 1 ELSE 0 END) AS active_tickets,
             SUM(CASE WHEN deleted_at IS NULL AND status = 'Resolved' THEN 1 ELSE 0 END) AS resolved_tickets,
-            SUM(CASE WHEN deleted_at IS NULL AND priority IN ('High', 'Critical') AND status NOT IN ('Resolved', 'Closed', 'Invalid') THEN 1 ELSE 0 END) AS high_priority_tickets
+            SUM(CASE WHEN deleted_at IS NULL AND status = 'Closed' THEN 1 ELSE 0 END) AS closed_tickets,
+            SUM(CASE WHEN deleted_at IS NULL AND priority = 'High' AND status NOT IN ('Resolved', 'Closed', 'Invalid') THEN 1 ELSE 0 END) AS high_priority_tickets
          FROM tickets"
     );
     $consoleStats = $consoleStatsStmt->fetch() ?: $consoleStats;
 }
 
+// PB-13: tickets resolved since the reporter last dismissed the notification
+$resolvedNotice = $isReporter ? newly_resolved_tickets($pdo, $currentUserId) : [];
+
 // Reporter (My Requests) stats (exclude deleted from active/resolved counts)
-$myStats = ['total_my' => 0, 'active_my' => 0, 'resolved_my' => 0];
+$myStats = ['total_my' => 0, 'active_my' => 0, 'resolved_my' => 0, 'awaiting_my' => 0];
 if ($isReporter) {
     $myStatsStmt = $pdo->prepare(
         "SELECT
             COUNT(*) AS total_my,
-            SUM(CASE WHEN deleted_at IS NULL AND status IN ('Open', 'In Review', 'Assigned', 'In Progress') THEN 1 ELSE 0 END) AS active_my,
-            SUM(CASE WHEN deleted_at IS NULL AND status IN ('Resolved', 'Closed') THEN 1 ELSE 0 END) AS resolved_my
+            SUM(CASE WHEN deleted_at IS NULL AND status IN ('Open', 'In Review', 'In Progress') THEN 1 ELSE 0 END) AS active_my,
+            SUM(CASE WHEN deleted_at IS NULL AND status IN ('Resolved', 'Closed') THEN 1 ELSE 0 END) AS resolved_my,
+            SUM(CASE WHEN deleted_at IS NULL AND status = 'Open' THEN 1 ELSE 0 END) AS awaiting_my
          FROM tickets
          WHERE reporter_id = :uid"
     );
@@ -214,18 +144,25 @@ if ($isReporter) {
 // Technician stats
 $techStats = ['assigned_count' => 0, 'in_progress_count' => 0, 'high_prio_count' => 0];
 if ($isTechnician) {
-    $techStatsStmt = $pdo->prepare(
-        "SELECT
+    $techStatsSql = "SELECT
             COUNT(*) AS assigned_count,
             SUM(CASE WHEN status = 'In Progress' THEN 1 ELSE 0 END) AS in_progress_count,
-            SUM(CASE WHEN priority IN ('High', 'Critical') AND status NOT IN ('Resolved', 'Closed', 'Invalid') THEN 1 ELSE 0 END) AS high_prio_count
+            SUM(CASE WHEN priority = 'High' AND status NOT IN ('Resolved', 'Closed', 'Invalid') THEN 1 ELSE 0 END) AS high_prio_count
          FROM tickets
          WHERE deleted_at IS NULL
            AND is_valid_report = 1
-           AND assigned_to = :uid
-           AND status <> 'Invalid'"
-    );
-    $techStatsStmt->execute(['uid' => $currentUserId]);
+           AND assigned_to IS NOT NULL
+           AND status <> 'Invalid'";
+    $techStatsParams = [];
+    if (!$isTechMonitor) {
+        $techStatsSql .= ' AND assigned_to = :uid';
+        $techStatsParams['uid'] = $currentUserId;
+    } elseif ($techFilter > 0) {
+        $techStatsSql .= ' AND assigned_to = :uid';
+        $techStatsParams['uid'] = $techFilter;
+    }
+    $techStatsStmt = $pdo->prepare($techStatsSql);
+    $techStatsStmt->execute($techStatsParams);
     $techStats = $techStatsStmt->fetch() ?: $techStats;
 }
 
@@ -242,71 +179,50 @@ $params = [];
 if ($isReporter) {
     $sql .= ' AND t.reporter_id = :current_uid';
     $params['current_uid'] = $currentUserId;
+} elseif ($isTechMonitor) {
+    $sql .= " AND t.deleted_at IS NULL AND t.is_valid_report = 1 AND t.assigned_to IS NOT NULL AND t.status <> 'Invalid'";
+    if ($techFilter > 0) {
+        $sql .= ' AND t.assigned_to = :current_pic';
+        $params['current_pic'] = $techFilter;
+    }
 } elseif ($isTechnician) {
     $sql .= " AND t.deleted_at IS NULL AND t.is_valid_report = 1 AND t.assigned_to = :current_pic AND t.status <> 'Invalid'";
     $params['current_pic'] = $currentUserId;
 }
 
-if ($buildingFilter !== '') {
-    $sql .= ' AND t.location LIKE :building';
-    $params['building'] = '%' . $buildingFilter . '%';
+[$filterSql, $filterParams] = console_filters_sql($consoleFilters);
+$sql .= $filterSql;
+$params = array_merge($params, $filterParams);
+
+// Facilities Console: paginated list
+$totalTickets = 0;
+$totalPages = 1;
+if ($isFacilities) {
+    $countStmt = $pdo->prepare('SELECT COUNT(*) FROM tickets t WHERE 1=1' . $filterSql);
+    $countStmt->execute($filterParams);
+    $totalTickets = (int) $countStmt->fetchColumn();
+    $totalPages = max(1, (int) ceil($totalTickets / CONSOLE_PAGE_SIZE));
+    $page = min($page, $totalPages);
 }
 
-if ($statusFilter !== '' && in_array($statusFilter, $allStatuses, true)) {
-    $sql .= ' AND t.status = :status';
-    $params['status'] = $statusFilter;
+$sql .= ' ORDER BY t.created_at DESC, t.id DESC';
+if ($isFacilities) {
+    $sql .= ' LIMIT ' . CONSOLE_PAGE_SIZE . ' OFFSET ' . (($page - 1) * CONSOLE_PAGE_SIZE);
 }
-
-if ($searchQuery !== '') {
-    $sql .= ' AND (t.ticket_code LIKE :q OR t.title LIKE :q OR t.location LIKE :q)';
-    $params['q'] = '%' . $searchQuery . '%';
-}
-
-$sql .= ' ORDER BY t.created_at DESC';
 
 $stmt = $pdo->prepare($sql);
 $stmt->execute($params);
 $tickets = $stmt->fetchAll();
 
-// Selected ticket & attachments for Facilities Console right panel
-$activeTicket = null;
-$activeAttachments = [];
-if ($isFacilities) {
-    if ($selectedId > 0) {
-        foreach ($tickets as $item) {
-            if ((int) $item['id'] === $selectedId) {
-                $activeTicket = $item;
-                break;
-            }
-        }
-        if (!$activeTicket) {
-            $oneStmt = $pdo->prepare(
-                'SELECT t.*, u_rep.full_name AS reporter_name, u_pic.full_name AS pic_name
-                 FROM tickets t
-                 JOIN users u_rep ON u_rep.id = t.reporter_id
-                 LEFT JOIN users u_pic ON u_pic.id = t.assigned_to
-                 WHERE t.id = :id LIMIT 1'
-            );
-            $oneStmt->execute(['id' => $selectedId]);
-            $activeTicket = $oneStmt->fetch() ?: null;
-        }
-    }
-    if (!$activeTicket && !empty($tickets)) {
-        $activeTicket = $tickets[0];
-    }
+/** Builds a console URL keeping the current filters. */
+$consoleUrl = static function (array $extra = []) use ($consoleFilters): string {
+    $q = array_filter(array_merge($consoleFilters, $extra), static fn ($v) => $v !== '' && $v !== null && $v !== 1);
+    return 'index.php' . ($q ? '?' . http_build_query($q) : '');
+};
 
-    // Only load attachments if the ticket has NOT been deleted by reporter
-    if ($activeTicket && empty($activeTicket['deleted_at'])) {
-        $attStmt = $pdo->prepare(
-            'SELECT id, media_type, file_path, original_name
-             FROM ticket_attachments
-             WHERE ticket_id = :tid
-             ORDER BY media_type ASC, id ASC'
-        );
-        $attStmt->execute(['tid' => (int) $activeTicket['id']]);
-        $activeAttachments = $attStmt->fetchAll();
-    }
-}
+/** CSV export link carrying the same filters as the console list (PB-12). */
+$csvQuery = http_build_query(array_filter($consoleFilters, static fn ($v) => $v !== ''));
+$csvExportUrl = 'export_csv.php' . ($csvQuery !== '' ? '?' . $csvQuery : '');
 
 $firstName = explode(' ', trim((string) $user['full_name']))[0] ?? 'User';
 
@@ -316,7 +232,7 @@ $pageHeadingMap = [
     'tech'    => 'Technician Tasks',
 ];
 
-render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab, $searchQuery);
+render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab);
 ?>
 
 <?php if ($isReporter): ?>
@@ -329,6 +245,35 @@ render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab,
     </div>
     <a href="ticket_create.php" class="btn btn-accent">+ Report an issue</a>
   </div>
+
+  <?php if (!empty($resolvedNotice)): ?>
+    <!-- PB-13: in-app notification for newly resolved tickets -->
+    <div role="status" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; flex-wrap: wrap; background: #e8f3ec; border: 1px solid #b7dcc4; border-left: 4px solid #1f6b3a; border-radius: 10px; padding: 14px 16px; margin-bottom: 16px;">
+      <div style="flex: 1; min-width: 240px;">
+        <div style="font-size: 14.5px; font-weight: 700; color: #1f6b3a;">
+          <?= count($resolvedNotice) === 1 ? 'Your request has been resolved' : count($resolvedNotice) . ' of your requests have been resolved' ?>
+        </div>
+        <div style="font-size: 12.5px; color: #1f4d30; margin: 2px 0 6px;">The facility should be ready to use again. Open a request to read the resolution notes.</div>
+        <ul style="margin: 0; padding-left: 18px; font-size: 13px; color: #152232;">
+          <?php foreach (array_slice($resolvedNotice, 0, 5) as $rn): ?>
+            <li style="margin: 2px 0;">
+              <a href="ticket_detail.php?id=<?= (int) $rn['id'] ?>" style="color: #173f66; font-weight: 600;"><?= htmlspecialchars((string) $rn['ticket_code'], ENT_QUOTES, 'UTF-8') ?></a>
+              &mdash; <?= htmlspecialchars((string) $rn['title'], ENT_QUOTES, 'UTF-8') ?>
+              <span style="color: #5b6d80; font-size: 12px;">(resolved <?= htmlspecialchars(format_ticket_date((string) $rn['resolved_at']), ENT_QUOTES, 'UTF-8') ?>)</span>
+            </li>
+          <?php endforeach; ?>
+          <?php if (count($resolvedNotice) > 5): ?>
+            <li style="margin: 2px 0; color: #5b6d80;">and <?= count($resolvedNotice) - 5 ?> more&hellip;</li>
+          <?php endif; ?>
+        </ul>
+      </div>
+      <form method="POST" action="index.php" style="margin: 0;">
+        <?= csrf_field() ?>
+        <input type="hidden" name="dismiss_resolved" value="1">
+        <button type="submit" style="padding: 6px 14px; font-size: 12.5px;">Got it</button>
+      </form>
+    </div>
+  <?php endif; ?>
 
   <?php if ($panelSuccess !== ''): ?>
     <div class="alert-success"><?= htmlspecialchars($panelSuccess, ENT_QUOTES, 'UTF-8') ?></div>
@@ -357,9 +302,8 @@ render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab,
         <div style="font-size: 12px; color: #5b6d80; margin-top: 2px;">Resolved</div>
       </div>
       <div>
-        <div style="font-size: 12px; color: #5b6d80;">Avg. first response</div>
-        <div style="font-size: 20px; font-weight: 700; color: #152232; margin-top: 2px;">1h 24m</div>
-        <div style="font-size: 11.5px; color: #173f66; margin-top: 2px;">&darr; 18% this month</div>
+        <div style="font-size: 22px; font-weight: 700; color: #152232;"><?= (int) $myStats['awaiting_my'] ?></div>
+        <div style="font-size: 12px; color: #5b6d80; margin-top: 2px;">Awaiting review</div>
       </div>
     </div>
   </div>
@@ -368,7 +312,7 @@ render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab,
     <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px;">
       <div>
         <h2 style="margin: 0; font-size: 17px; color: #152232;">My submitted requests</h2>
-        <div style="font-size: 12.5px; color: #5b6d80;">Track updates and repair progress. Reports still in review can be deleted.</div>
+        <div style="font-size: 12.5px; color: #5b6d80;">Track updates and repair progress. Reports with status Open or In Review can be deleted.</div>
       </div>
       <a href="index.php?filter=<?= $showFilterBar ? '0' : '1' ?>" class="btn btn-secondary">Filter</a>
     </div>
@@ -407,9 +351,7 @@ render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab,
         <?php foreach ($tickets as $t): ?>
           <?php
           $isDeleted = !empty($t['deleted_at']);
-          $canDelete = !$isDeleted
-              && $t['is_valid_report'] === null
-              && in_array((string) $t['status'], ['Open', 'In Review'], true);
+          $canDelete = ticket_is_deletable($t);
 
           $hasNote = isset($t['resolution_note']) && trim((string) $t['resolution_note']) !== '';
           if ($isDeleted) {
@@ -439,7 +381,7 @@ render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab,
                   <?= htmlspecialchars((string) $t['location'], ENT_QUOTES, 'UTF-8') ?> &bull; <?= htmlspecialchars((string) $t['category'], ENT_QUOTES, 'UTF-8') ?>
                 </div>
                 <div style="font-size: 11.5px; color: #b91c1c; text-decoration: line-through; margin-top: 4px;">
-                  <?= htmlspecialchars((string) $t['ticket_code'], ENT_QUOTES, 'UTF-8') ?>
+                  <?= htmlspecialchars((string) $t['ticket_code'], ENT_QUOTES, 'UTF-8') ?> &bull; Submitted <?= htmlspecialchars(format_ticket_date($t['created_at'] ?? null), ENT_QUOTES, 'UTF-8') ?>
                 </div>
               </div>
 
@@ -456,15 +398,29 @@ render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab,
               >
                 <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                   <span style="font-size: 15px; font-weight: 700; color: #152232;"><?= htmlspecialchars((string) $t['title'], ENT_QUOTES, 'UTF-8') ?></span>
-                  <span class="badge <?= in_array($t['status'], ['In Progress', 'Assigned', 'Invalid'], true) ? 'badge-orange' : '' ?>">
+                  <span class="badge <?= in_array($t['status'], ['In Review', 'In Progress', 'Invalid'], true) ? 'badge-orange' : '' ?>">
                     <?= htmlspecialchars((string) $t['status'], ENT_QUOTES, 'UTF-8') ?>
                   </span>
+                  <?php if (!empty($t['priority']) && $t['status'] !== 'Invalid'): ?>
+                    <?php
+                    $prioStyles = [
+                        'Low'      => 'background:#e8f3ec;color:#1f6b3a;border:1px solid #b7dcc4;',
+                        'Medium'   => 'background:#e8eff6;color:#173f66;border:1px solid #c5d6e8;',
+                        'High'     => 'background:#fee2e2;color:#b91c1c;border:1px solid #fca5a5;',
+                    ];
+                    ?>
+                    <span
+                      class="badge badge-priority"
+                      title="Priority"
+                      style="<?= $prioStyles[(string) $t['priority']] ?? '' ?>"
+                    ><?= htmlspecialchars((string) $t['priority'], ENT_QUOTES, 'UTF-8') ?></span>
+                  <?php endif; ?>
                 </div>
                 <div style="font-size: 12.5px; color: #5b6d80; margin-top: 4px;">
                   <?= htmlspecialchars((string) $t['location'], ENT_QUOTES, 'UTF-8') ?> &bull; <?= htmlspecialchars((string) $t['category'], ENT_QUOTES, 'UTF-8') ?>
                 </div>
                 <div style="font-size: 11.5px; color: #5b6d80; margin-top: 4px;">
-                  <?= htmlspecialchars((string) $t['ticket_code'], ENT_QUOTES, 'UTF-8') ?>
+                  <?= htmlspecialchars((string) $t['ticket_code'], ENT_QUOTES, 'UTF-8') ?> &bull; Submitted <?= htmlspecialchars(format_ticket_date($t['created_at'] ?? null), ENT_QUOTES, 'UTF-8') ?>
                 </div>
               </a>
 
@@ -485,6 +441,7 @@ render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab,
                     style="margin: 0;"
                     onsubmit="return confirm('Are you sure you want to delete this report? It will remain shown as deleted in red strikethrough.');"
                   >
+    <?= csrf_field() ?>
                     <input type="hidden" name="delete_my_ticket" value="1">
                     <input type="hidden" name="ticket_id" value="<?= (int) $t['id'] ?>">
                     <button
@@ -508,11 +465,35 @@ render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab,
   <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px; margin-bottom: 18px;">
     <div>
       <div style="font-size: 11px; font-weight: 700; letter-spacing: 0.07em; text-transform: uppercase; color: #5b6d80;">Technician Workspace</div>
-      <h1 style="margin: 4px 0 4px; font-size: 26px; color: #152232;">Today's assigned work</h1>
-      <div style="font-size: 13.5px; color: #5b6d80;">Validated tasks assigned to <?= htmlspecialchars((string) $user['full_name'], ENT_QUOTES, 'UTF-8') ?> &bull; <?= count($tickets) ?> tasks.</div>
+      <?php if ($isTechMonitor): ?>
+        <h1 style="margin: 4px 0 4px; font-size: 26px; color: #152232;">All technician tasks</h1>
+        <div style="font-size: 13.5px; color: #5b6d80;">Validated tasks assigned to Field Technicians &bull; <?= count($tickets) ?> tasks. View only &mdash; tasks are resolved by the assigned technician.</div>
+      <?php else: ?>
+        <h1 style="margin: 4px 0 4px; font-size: 26px; color: #152232;">Today's assigned work</h1>
+        <div style="font-size: 13.5px; color: #5b6d80;">Validated tasks assigned to <?= htmlspecialchars((string) $user['full_name'], ENT_QUOTES, 'UTF-8') ?> &bull; <?= count($tickets) ?> tasks.</div>
+      <?php endif; ?>
     </div>
-    <span class="badge">ON SHIFT</span>
+    <span class="badge"><?= $isTechMonitor ? 'MONITORING VIEW' : 'ON SHIFT' ?></span>
   </div>
+
+  <?php if ($isTechMonitor): ?>
+    <form method="GET" action="index.php" style="display: flex; gap: 8px; align-items: end; flex-wrap: wrap; margin-bottom: 14px;">
+      <input type="hidden" name="view" value="tech">
+      <div style="min-width: 220px;">
+        <label for="tech">Technician</label>
+        <select id="tech" name="tech">
+          <option value="">All technicians</option>
+          <?php foreach ($technicians as $tech): ?>
+            <option value="<?= (int) $tech['id'] ?>" <?= $techFilter === (int) $tech['id'] ? 'selected' : '' ?>>
+              <?= htmlspecialchars((string) $tech['full_name'], ENT_QUOTES, 'UTF-8') ?>
+            </option>
+          <?php endforeach; ?>
+        </select>
+      </div>
+      <button type="submit">Filter</button>
+      <a href="index.php?view=tech" class="btn btn-secondary">Reset</a>
+    </form>
+  <?php endif; ?>
 
   <?php if ($panelSuccess !== ''): ?>
     <div class="alert-success"><?= htmlspecialchars($panelSuccess, ENT_QUOTES, 'UTF-8') ?></div>
@@ -530,7 +511,7 @@ render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab,
     <div style="display: flex; flex-wrap: wrap; gap: 28px; align-items: center;">
       <div>
         <span style="font-size: 18px; font-weight: 700; color: #173f66;"><?= (int) $techStats['assigned_count'] ?></span>
-        <span style="font-size: 12.5px; color: #5b6d80; margin-left: 4px;">Assigned</span>
+        <span style="font-size: 12.5px; color: #5b6d80; margin-left: 4px;">Assigned tasks</span>
       </div>
       <div>
         <span style="font-size: 18px; font-weight: 700; color: #d96612;"><?= (int) $techStats['in_progress_count'] ?></span>
@@ -543,11 +524,11 @@ render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab,
     </div>
   </div>
 
-  <div style="display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 18px; align-items: start;">
+  <div>
     <div style="display: flex; flex-direction: column; gap: 12px;">
       <?php if (empty($tickets)): ?>
         <div class="card" style="text-align: center; padding: 36px 20px; color: #5b6d80;">
-          No validated tasks assigned to you right now.
+          <?= $isTechMonitor ? 'No validated tasks assigned to technicians right now.' : 'No validated tasks assigned to you right now.' ?>
         </div>
       <?php else: ?>
         <?php $idx = 1; foreach ($tickets as $t): ?>
@@ -556,11 +537,11 @@ render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab,
               <span style="font-size: 20px; font-weight: 700; color: #173f66;"><?= str_pad((string) $idx++, 2, '0', STR_PAD_LEFT) ?></span>
               <div style="display: flex; gap: 6px; flex-wrap: wrap;">
                 <?php if (!empty($t['priority'])): ?>
-                  <span class="badge <?= in_array($t['priority'], ['High', 'Critical'], true) ? 'badge-orange' : '' ?>">
+                  <span class="badge <?= $t['priority'] === 'High' ? 'badge-orange' : '' ?>">
                     <?= htmlspecialchars((string) $t['priority'], ENT_QUOTES, 'UTF-8') ?>
                   </span>
                 <?php endif; ?>
-                <span class="badge <?= in_array($t['status'], ['In Progress', 'Assigned'], true) ? 'badge-orange' : '' ?>">
+                <span class="badge <?= in_array($t['status'], ['In Review', 'In Progress'], true) ? 'badge-orange' : '' ?>">
                   <?= htmlspecialchars((string) $t['status'], ENT_QUOTES, 'UTF-8') ?>
                 </span>
               </div>
@@ -597,13 +578,9 @@ render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab,
                 PIC: <strong><?= htmlspecialchars((string) ($t['pic_name'] ?? 'Unassigned'), ENT_QUOTES, 'UTF-8') ?></strong>
               </div>
               <div style="display: flex; gap: 8px;">
-                <a href="ticket_detail.php?id=<?= (int) $t['id'] ?>" class="btn btn-secondary" style="padding: 6px 12px; font-size: 12.5px;">View &amp; update</a>
-                <?php if ($t['status'] !== 'Resolved' && $t['status'] !== 'Closed'): ?>
-                  <form method="POST" action="index.php" style="margin: 0;">
-                    <input type="hidden" name="mark_resolved_ticket" value="1">
-                    <input type="hidden" name="ticket_id" value="<?= (int) $t['id'] ?>">
-                    <button type="submit" class="btn btn-accent" style="padding: 6px 12px; font-size: 12.5px;">Mark resolved</button>
-                  </form>
+                <a href="ticket_detail.php?id=<?= (int) $t['id'] ?>" class="btn btn-secondary" style="padding: 6px 12px; font-size: 12.5px;"><?= $isTechMonitor ? 'View details' : 'View &amp; update' ?></a>
+                <?php if (!$isTechMonitor && $t['status'] !== 'Resolved' && $t['status'] !== 'Closed'): ?>
+                  <a href="ticket_detail.php?id=<?= (int) $t['id'] ?>&amp;resolve=1" class="btn btn-accent" style="padding: 6px 12px; font-size: 12.5px;" title="Upload a repair photo and mark this task Resolved">Mark resolved</a>
                 <?php endif; ?>
               </div>
             </div>
@@ -612,11 +589,6 @@ render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab,
       <?php endif; ?>
     </div>
 
-    <div class="card" style="text-align: center; padding: 36px 22px; margin-bottom: 0;">
-      <div style="width: 44px; height: 44px; border-radius: 50%; background: #e8eff6; color: #173f66; display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 18px; margin-bottom: 10px;">&#10003;</div>
-      <div style="font-size: 15px; font-weight: 700; color: #152232;">You're all caught up after these tasks</div>
-      <div style="font-size: 12.5px; color: #5b6d80; margin-top: 4px;">Validated assignments from Facilities Staff will appear here automatically.</div>
-    </div>
   </div>
 
 <?php else: ?>
@@ -630,7 +602,7 @@ render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab,
     <span class="badge">&bull; Live &bull; Updated just now</span>
   </div>
 
-  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 20px;">
+  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin-bottom: 20px;">
     <div class="card" style="margin-bottom: 0;">
       <div style="font-size: 12.5px; color: #5b6d80; font-weight: 500;">Open requests</div>
       <div style="font-size: 26px; font-weight: 700; margin-top: 6px; color: #173f66;"><?= str_pad((string) (int) $consoleStats['open_tickets'], 2, '0', STR_PAD_LEFT) ?></div>
@@ -644,65 +616,124 @@ render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab,
     <div class="card" style="margin-bottom: 0;">
       <div style="font-size: 12.5px; color: #5b6d80; font-weight: 500;">Resolved</div>
       <div style="font-size: 26px; font-weight: 700; margin-top: 6px; color: #173f66;"><?= str_pad((string) (int) $consoleStats['resolved_tickets'], 2, '0', STR_PAD_LEFT) ?></div>
-      <div style="font-size: 12px; color: #5b6d80; margin-top: 4px;">Completed repairs</div>
+      <div style="font-size: 12px; color: #5b6d80; margin-top: 4px;">Repaired, waiting to be closed</div>
+    </div>
+    <div class="card" style="margin-bottom: 0;">
+      <div style="font-size: 12.5px; color: #5b6d80; font-weight: 500;">Closed</div>
+      <div style="font-size: 26px; font-weight: 700; margin-top: 6px; color: #17663a;"><?= str_pad((string) (int) $consoleStats['closed_tickets'], 2, '0', STR_PAD_LEFT) ?></div>
+      <div style="font-size: 12px; color: #5b6d80; margin-top: 4px;">Completed &amp; closed</div>
     </div>
     <div class="card" style="margin-bottom: 0;">
       <div style="font-size: 12.5px; color: #5b6d80; font-weight: 500;">High priority</div>
       <div style="font-size: 26px; font-weight: 700; margin-top: 6px; color: #d96612;"><?= str_pad((string) (int) $consoleStats['high_priority_tickets'], 2, '0', STR_PAD_LEFT) ?></div>
-      <div style="font-size: 12px; color: #5b6d80; margin-top: 4px;">Needs attention</div>
+      <div style="font-size: 12px; color: #5b6d80; margin-top: 4px;">High priority, still open</div>
     </div>
   </div>
 
-  <div style="display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1.15fr); gap: 18px; align-items: start;">
-    <div class="card" style="margin-bottom: 0;">
-      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
-        <div>
-          <h2 style="margin: 0; font-size: 17px; color: #152232;">Active requests</h2>
-          <div style="font-size: 12.5px; color: #5b6d80;"><?= count($tickets) ?> requests matching current view</div>
-        </div>
-        <span class="badge">All tickets</span>
+  <?php if ($panelSuccess !== ''): ?>
+    <div class="alert-success"><?= htmlspecialchars($panelSuccess, ENT_QUOTES, 'UTF-8') ?></div>
+  <?php endif; ?>
+  <?php if (!empty($panelErrors)): ?>
+    <div class="alert-error">
+      <?php foreach ($panelErrors as $err): ?>
+        <div><?= htmlspecialchars($err, ENT_QUOTES, 'UTF-8') ?></div>
+      <?php endforeach; ?>
+    </div>
+  <?php endif; ?>
+
+  <style>
+    .console-ticket { border-radius: 9px; border: 1px solid #dce3eb; background: #ffffff; }
+    .console-ticket[open] { border-color: #173f66; background: #f8fbff; }
+    .console-ticket.is-deleted { border-color: #fca5a5; background: #fef2f2; }
+    .console-ticket.is-deleted[open] { border-color: #b91c1c; }
+    .console-ticket > summary { list-style: none; cursor: pointer; padding: 14px; }
+    .console-ticket > summary::-webkit-details-marker { display: none; }
+    .console-ticket-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 0 14px 14px; }
+  </style>
+
+  <div class="card" style="margin-bottom: 0;">
+    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
+      <div>
+        <h2 style="margin: 0; font-size: 17px; color: #152232;">Active requests</h2>
+        <div style="font-size: 12.5px; color: #5b6d80;"><?= $totalTickets ?> requests matching current view &bull; click a request to open it</div>
       </div>
+      <span class="badge">All tickets</span>
+    </div>
 
-      <form method="GET" action="index.php" style="display: grid; grid-template-columns: 1fr 150px auto; gap: 8px; align-items: end; margin-bottom: 14px;">
-        <?php if ($searchQuery !== ''): ?>
-          <input type="hidden" name="q" value="<?= htmlspecialchars($searchQuery, ENT_QUOTES, 'UTF-8') ?>">
-        <?php endif; ?>
-        <div>
-          <label for="building">Building / Location</label>
-          <input type="text" id="building" name="building" placeholder="e.g. Building A" value="<?= htmlspecialchars($buildingFilter, ENT_QUOTES, 'UTF-8') ?>">
-        </div>
-        <div>
-          <label for="status">Status</label>
-          <select id="status" name="status">
-            <option value="">All statuses</option>
-            <?php foreach ($allStatuses as $st): ?>
-              <option value="<?= htmlspecialchars($st, ENT_QUOTES, 'UTF-8') ?>" <?= $statusFilter === $st ? 'selected' : '' ?>>
-                <?= htmlspecialchars($st, ENT_QUOTES, 'UTF-8') ?>
-              </option>
-            <?php endforeach; ?>
-          </select>
-        </div>
-        <div style="display: flex; gap: 6px;">
-          <button type="submit">Filter</button>
-          <a href="index.php" class="btn btn-secondary">Reset</a>
-        </div>
-      </form>
+    <form method="GET" action="index.php" style="display: flex; flex-wrap: wrap; gap: 8px; align-items: end; margin-bottom: 14px;">
+      <div style="flex: 1 1 220px;">
+        <label for="q">Search</label>
+        <input type="search" id="q" name="q" maxlength="100" placeholder="Ticket ID or building/room" value="<?= htmlspecialchars($qFilter, ENT_QUOTES, 'UTF-8') ?>">
+      </div>
+      <div style="flex: 1 1 180px;">
+        <label for="building">Building / Location</label>
+        <input type="text" id="building" name="building" placeholder="e.g. Building A" value="<?= htmlspecialchars($buildingFilter, ENT_QUOTES, 'UTF-8') ?>">
+      </div>
+      <div style="flex: 0 1 150px;">
+        <label for="status">Status</label>
+        <select id="status" name="status">
+          <option value="">All statuses</option>
+          <?php foreach ($allStatuses as $st): ?>
+            <option value="<?= htmlspecialchars($st, ENT_QUOTES, 'UTF-8') ?>" <?= $statusFilter === $st ? 'selected' : '' ?>>
+              <?= htmlspecialchars($st, ENT_QUOTES, 'UTF-8') ?>
+            </option>
+          <?php endforeach; ?>
+        </select>
+      </div>
+      <div style="flex: 0 1 140px;">
+        <label for="priority">Priority</label>
+        <select id="priority" name="priority">
+          <option value="">All priorities</option>
+          <?php foreach (TICKET_PRIORITIES as $pr): ?>
+            <option value="<?= htmlspecialchars($pr, ENT_QUOTES, 'UTF-8') ?>" <?= $priorityFilter === $pr ? 'selected' : '' ?>>
+              <?= htmlspecialchars($pr, ENT_QUOTES, 'UTF-8') ?>
+            </option>
+          <?php endforeach; ?>
+        </select>
+      </div>
+      <div style="flex: 0 1 170px;">
+        <label for="category">Category</label>
+        <select id="category" name="category">
+          <option value="">All categories</option>
+          <?php foreach ($allCategories as $cat): ?>
+            <option value="<?= htmlspecialchars($cat, ENT_QUOTES, 'UTF-8') ?>" <?= $categoryFilter === $cat ? 'selected' : '' ?>>
+              <?= htmlspecialchars($cat, ENT_QUOTES, 'UTF-8') ?>
+            </option>
+          <?php endforeach; ?>
+        </select>
+      </div>
+      <div style="flex: 0 1 145px;">
+        <label for="from">Submitted from</label>
+        <input type="date" id="from" name="from" value="<?= htmlspecialchars($fromFilter, ENT_QUOTES, 'UTF-8') ?>">
+      </div>
+      <div style="flex: 0 1 145px;">
+        <label for="to">Submitted to</label>
+        <input type="date" id="to" name="to" value="<?= htmlspecialchars($toFilter, ENT_QUOTES, 'UTF-8') ?>">
+      </div>
+      <div style="display: flex; gap: 6px;">
+        <button type="submit">Filter</button>
+        <a href="index.php" class="btn btn-secondary">Reset</a>
+        <a
+          href="<?= htmlspecialchars($csvExportUrl, ENT_QUOTES, 'UTF-8') ?>"
+          class="btn btn-secondary"
+          title="Download every ticket matching the current filters (all pages) as a CSV file"
+        >Export CSV</a>
+      </div>
+    </form>
 
-      <?php if (empty($tickets)): ?>
-        <div style="padding: 24px; text-align: center; color: #5b6d80; background: #f5f7fa; border-radius: 8px;">
-          No tickets match the current filters.
-        </div>
-      <?php else: ?>
-        <div style="display: flex; flex-direction: column; gap: 10px;">
-          <?php foreach ($tickets as $t): ?>
-            <?php
-            $isSelected = $activeTicket && ((int) $activeTicket['id'] === (int) $t['id']);
-            $tDeleted = !empty($t['deleted_at']);
-            ?>
-            <a
-              href="index.php?ticket_id=<?= (int) $t['id'] ?>&building=<?= urlencode($buildingFilter) ?>&status=<?= urlencode($statusFilter) ?>&q=<?= urlencode($searchQuery) ?>"
-              style="display: block; text-decoration: none; color: inherit; padding: 14px; border-radius: 9px; border: 1px solid <?= $tDeleted ? ($isSelected ? '#b91c1c' : '#fca5a5') : ($isSelected ? '#173f66' : '#dce3eb') ?>; background: <?= $tDeleted ? '#fef2f2' : ($isSelected ? '#f8fbff' : '#ffffff') ?>;"
-            >
+    <?php if (empty($tickets)): ?>
+      <div style="padding: 24px; text-align: center; color: #5b6d80; background: #f5f7fa; border-radius: 8px;">
+        No tickets match the current filters.
+      </div>
+    <?php else: ?>
+      <div style="display: flex; flex-direction: column; gap: 10px;" id="consoleTicketList">
+        <?php foreach ($tickets as $t): ?>
+          <?php
+          $tDeleted = !empty($t['deleted_at']);
+          $tPriority = (string) ($t['priority'] ?? '');
+          ?>
+          <details class="console-ticket <?= $tDeleted ? 'is-deleted' : '' ?>" <?= $selectedId === (int) $t['id'] ? 'open' : '' ?>>
+            <summary>
               <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 10px;">
                 <div>
                   <?php if ($tDeleted): ?>
@@ -726,246 +757,71 @@ render_header($pageHeadingMap[$viewTab] ?? 'My Requests', $user, true, $viewTab,
                   <?php endif; ?>
                 </div>
 
-                <?php if ($tDeleted): ?>
-                  <span style="display: inline-block; background: #fee2e2; color: #b91c1c; border: 1px solid #fca5a5; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700;">
-                    Deleted by Reporter
-                  </span>
-                <?php else: ?>
-                  <span class="badge <?= in_array($t['status'], ['In Progress', 'Assigned', 'Invalid'], true) ? 'badge-orange' : '' ?>">
-                    <?= htmlspecialchars((string) $t['status'], ENT_QUOTES, 'UTF-8') ?>
-                  </span>
-                <?php endif; ?>
-              </div>
-            </a>
-          <?php endforeach; ?>
-        </div>
-      <?php endif; ?>
-    </div>
-
-    <!-- Right Detail, Evidence Viewer & Conditional Review Gate Panel -->
-    <div class="card" style="margin-bottom: 0;">
-      <?php if (!$activeTicket): ?>
-        <h2 style="margin: 0 0 8px; font-size: 17px;">Ticket details</h2>
-        <div style="color: #5b6d80; font-size: 13.5px;">Select a ticket on the left to review and process.</div>
-      <?php elseif (!empty($activeTicket['deleted_at'])): ?>
-        <!-- Deleted report notice: details, attachments, and review form are completely hidden -->
-        <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 10px;">
-          <div>
-            <div style="font-size: 11.5px; font-weight: 700; color: #b91c1c;"><?= htmlspecialchars((string) $activeTicket['ticket_code'], ENT_QUOTES, 'UTF-8') ?></div>
-            <h2 style="margin: 2px 0 0; font-size: 17px; color: #b91c1c; text-decoration: line-through;">
-              <?= htmlspecialchars((string) $activeTicket['title'], ENT_QUOTES, 'UTF-8') ?>
-            </h2>
-          </div>
-          <span style="display: inline-block; background: #fee2e2; color: #b91c1c; border: 1px solid #fca5a5; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700;">
-            Deleted by Reporter
-          </span>
-        </div>
-
-        <div style="font-size: 12px; color: #5b6d80; padding-bottom: 12px; border-bottom: 1px solid #fca5a5;">
-          Reported by <strong><?= htmlspecialchars((string) $activeTicket['reporter_name'], ENT_QUOTES, 'UTF-8') ?></strong>
-        </div>
-
-        <div style="margin-top: 14px; background: #fef2f2; border: 1px solid #fca5a5; color: #991b1b; border-radius: 8px; padding: 14px; font-size: 13.5px; line-height: 1.55;">
-          <strong>Notice: This report has been deleted by the reporter.</strong><br>
-          Report details, description, and submitted media are hidden and no further review action is required.
-        </div>
-      <?php else: ?>
-        <?php
-        $cValid = $activeTicket['is_valid_report'] === null ? '' : (string) (int) $activeTicket['is_valid_report'];
-        $cPriority = (string) ($activeTicket['priority'] ?? '');
-        $cPic = $activeTicket['assigned_to'] === null ? '' : (string) (int) $activeTicket['assigned_to'];
-        $cStatus = in_array((string) $activeTicket['status'], $validProcessStatuses, true)
-            ? (string) $activeTicket['status']
-            : 'Assigned';
-        $cNote = (string) ($activeTicket['resolution_note'] ?? '');
-        ?>
-        <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 8px;">
-          <div>
-            <div style="font-size: 11.5px; font-weight: 700; color: #5b6d80;"><?= htmlspecialchars((string) $activeTicket['ticket_code'], ENT_QUOTES, 'UTF-8') ?></div>
-            <h2 style="margin: 2px 0 0; font-size: 17px; color: #152232;"><?= htmlspecialchars((string) $activeTicket['title'], ENT_QUOTES, 'UTF-8') ?></h2>
-          </div>
-          <span class="badge <?= in_array((string) $activeTicket['status'], ['In Progress', 'Assigned', 'Invalid'], true) ? 'badge-orange' : '' ?>">
-            <?= htmlspecialchars((string) $activeTicket['status'], ENT_QUOTES, 'UTF-8') ?>
-          </span>
-        </div>
-
-        <div style="font-size: 12px; color: #5b6d80; padding-bottom: 12px; border-bottom: 1px solid #dce3eb;">
-          <?= htmlspecialchars((string) $activeTicket['location'], ENT_QUOTES, 'UTF-8') ?> &bull; Reported by <strong><?= htmlspecialchars((string) $activeTicket['reporter_name'], ENT_QUOTES, 'UTF-8') ?></strong>
-        </div>
-
-        <?php if ($panelSuccess !== ''): ?>
-          <div class="alert-success" style="margin-top: 12px;"><?= htmlspecialchars($panelSuccess, ENT_QUOTES, 'UTF-8') ?></div>
-        <?php endif; ?>
-
-        <?php if (!empty($panelErrors)): ?>
-          <div class="alert-error" style="margin-top: 12px;">
-            <?php foreach ($panelErrors as $err): ?>
-              <div><?= htmlspecialchars($err, ENT_QUOTES, 'UTF-8') ?></div>
-            <?php endforeach; ?>
-          </div>
-        <?php endif; ?>
-
-        <div style="margin-top: 12px;">
-          <div style="font-size: 11.5px; font-weight: 700; color: #173f66; margin-bottom: 4px;">Issue details</div>
-          <div style="font-size: 13px; color: #152232; line-height: 1.5; background: #f5f7fa; padding: 10px 12px; border-radius: 8px;">
-            <?= nl2br(htmlspecialchars((string) $activeTicket['description'], ENT_QUOTES, 'UTF-8')) ?>
-          </div>
-        </div>
-
-        <?php if (!empty($activeAttachments)): ?>
-          <div style="margin-top: 12px;">
-            <div style="font-size: 11.5px; font-weight: 700; color: #173f66; margin-bottom: 6px;">Submitted Evidence (Photos &amp; Video)</div>
-            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-              <?php foreach ($activeAttachments as $att): ?>
-                <?php if ($att['media_type'] === 'photo'): ?>
-                  <a href="<?= htmlspecialchars((string) $att['file_path'], ENT_QUOTES, 'UTF-8') ?>" target="_blank" title="Open full photo">
-                    <img
-                      src="<?= htmlspecialchars((string) $att['file_path'], ENT_QUOTES, 'UTF-8') ?>"
-                      alt="<?= htmlspecialchars((string) ($att['original_name'] ?? 'Photo'), ENT_QUOTES, 'UTF-8') ?>"
-                      style="width: 96px; height: 96px; object-fit: cover; border-radius: 8px; border: 1px solid #dce3eb; display: block;"
-                    >
-                  </a>
-                <?php endif; ?>
-              <?php endforeach; ?>
-            </div>
-
-            <?php foreach ($activeAttachments as $att): ?>
-              <?php if ($att['media_type'] === 'video'): ?>
-                <div style="margin-top: 8px;">
-                  <video
-                    controls
-                    preload="metadata"
-                    style="width: 100%; max-height: 220px; border-radius: 8px; border: 1px solid #dce3eb; background: #000;"
-                  >
-                    <source src="<?= htmlspecialchars((string) $att['file_path'], ENT_QUOTES, 'UTF-8') ?>">
-                    Your browser does not support video playback.
-                  </video>
+                <div style="display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; flex-shrink: 0;">
+                  <?php if ($tDeleted): ?>
+                    <span style="display: inline-block; background: #fee2e2; color: #b91c1c; border: 1px solid #fca5a5; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700;">
+                      Deleted by Reporter
+                    </span>
+                  <?php else: ?>
+                    <span class="badge <?= in_array($t['status'], ['In Review', 'In Progress', 'Invalid'], true) ? 'badge-orange' : '' ?>">
+                      <?= htmlspecialchars((string) $t['status'], ENT_QUOTES, 'UTF-8') ?>
+                    </span>
+                    <?php if ($tPriority !== ''): ?>
+                      <span class="badge <?= $tPriority === 'High' ? 'badge-orange' : '' ?>" title="Priority">
+                        <?= htmlspecialchars($tPriority, ENT_QUOTES, 'UTF-8') ?>
+                      </span>
+                    <?php endif; ?>
+                  <?php endif; ?>
                 </div>
+              </div>
+            </summary>
+            <div class="console-ticket-actions">
+              <a href="ticket_detail.php?id=<?= (int) $t['id'] ?>" class="btn btn-accent" style="padding: 6px 14px; font-size: 12.5px;">View ticket details &rarr;</a>
+            </div>
+          </details>
+        <?php endforeach; ?>
+      </div>
+
+      <?php if ($totalPages > 1): ?>
+        <?php
+        $firstShown = ($page - 1) * CONSOLE_PAGE_SIZE + 1;
+        $lastShown = min($page * CONSOLE_PAGE_SIZE, $totalTickets);
+        $winStart = max(1, $page - 2);
+        $winEnd = min($totalPages, $page + 2);
+        $pgStyle = 'padding: 5px 11px; font-size: 12.5px; min-width: 34px; text-align: center;';
+        ?>
+        <nav style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 14px;" aria-label="Pagination">
+          <div style="font-size: 12.5px; color: #5b6d80;">Showing <?= $firstShown ?>&ndash;<?= $lastShown ?> of <?= $totalTickets ?></div>
+          <div style="display: flex; gap: 4px; flex-wrap: wrap;">
+            <?php if ($page > 1): ?>
+              <a class="btn btn-secondary" style="<?= $pgStyle ?>" href="<?= htmlspecialchars($consoleUrl(['page' => $page - 1]), ENT_QUOTES, 'UTF-8') ?>">&larr; Prev</a>
+            <?php endif; ?>
+            <?php for ($pg = $winStart; $pg <= $winEnd; $pg++): ?>
+              <?php if ($pg === $page): ?>
+                <span class="btn" style="<?= $pgStyle ?> cursor: default;" aria-current="page"><?= $pg ?></span>
+              <?php else: ?>
+                <a class="btn btn-secondary" style="<?= $pgStyle ?>" href="<?= htmlspecialchars($consoleUrl(['page' => $pg]), ENT_QUOTES, 'UTF-8') ?>"><?= $pg ?></a>
               <?php endif; ?>
-            <?php endforeach; ?>
+            <?php endfor; ?>
+            <?php if ($page < $totalPages): ?>
+              <a class="btn btn-secondary" style="<?= $pgStyle ?>" href="<?= htmlspecialchars($consoleUrl(['page' => $page + 1]), ENT_QUOTES, 'UTF-8') ?>">Next &rarr;</a>
+            <?php endif; ?>
           </div>
-        <?php endif; ?>
-
-        <form method="POST" action="index.php?ticket_id=<?= (int) $activeTicket['id'] ?>" style="margin-top: 14px;" id="consoleReviewForm">
-          <input type="hidden" name="quick_update_ticket" value="1">
-          <input type="hidden" name="ticket_id" value="<?= (int) $activeTicket['id'] ?>">
-
-          <!-- Step 1: Valid Report? (Always shown first, required) -->
-          <div class="form-group">
-            <label for="q_valid">Valid Report? *</label>
-            <select id="q_valid" name="is_valid_report" required>
-              <option value="" <?= $cValid === '' ? 'selected' : '' ?>>-- Select Valid / Invalid --</option>
-              <option value="1" <?= $cValid === '1' ? 'selected' : '' ?>>Valid</option>
-              <option value="0" <?= $cValid === '0' ? 'selected' : '' ?>>Invalid</option>
-            </select>
-          </div>
-
-          <!-- Branch: Valid -> Priority, Technician/PIC, Status (all required) -->
-          <div id="validFieldsGroup" style="display: <?= $cValid === '1' ? 'block' : 'none' ?>;">
-            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
-              <div class="form-group">
-                <label for="q_priority">Priority *</label>
-                <select id="q_priority" name="priority">
-                  <option value="" <?= $cPriority === '' ? 'selected' : '' ?>>Select priority</option>
-                  <option value="Low" <?= $cPriority === 'Low' ? 'selected' : '' ?>>Low</option>
-                  <option value="Medium" <?= $cPriority === 'Medium' ? 'selected' : '' ?>>Medium</option>
-                  <option value="High" <?= $cPriority === 'High' ? 'selected' : '' ?>>High</option>
-                  <option value="Critical" <?= $cPriority === 'Critical' ? 'selected' : '' ?>>Critical</option>
-                </select>
-              </div>
-
-              <div class="form-group">
-                <label for="q_pic">Assign Technician / PIC *</label>
-                <select id="q_pic" name="assigned_to">
-                  <option value="">Select technician</option>
-                  <?php foreach ($technicians as $tech): ?>
-                    <option value="<?= (int) $tech['id'] ?>" <?= $cPic === (string) (int) $tech['id'] ? 'selected' : '' ?>>
-                      <?= htmlspecialchars((string) $tech['full_name'], ENT_QUOTES, 'UTF-8') ?>
-                    </option>
-                  <?php endforeach; ?>
-                </select>
-              </div>
-            </div>
-
-            <div class="form-group">
-              <label for="q_status">Status *</label>
-              <select id="q_status" name="status">
-                <?php foreach ($validProcessStatuses as $st): ?>
-                  <option value="<?= htmlspecialchars($st, ENT_QUOTES, 'UTF-8') ?>" <?= $cStatus === $st ? 'selected' : '' ?>>
-                    <?= htmlspecialchars($st, ENT_QUOTES, 'UTF-8') ?>
-                  </option>
-                <?php endforeach; ?>
-              </select>
-            </div>
-          </div>
-
-          <!-- Shared optional Notes (shown once either Valid or Invalid is chosen) -->
-          <div id="notesFieldGroup" class="form-group" style="display: <?= ($cValid === '1' || $cValid === '0') ? 'block' : 'none' ?>;">
-            <label for="q_note" id="q_note_label">
-              <?= $cValid === '0' ? 'Rejection Notes (Optional)' : 'Notes (Optional)' ?>
-            </label>
-            <textarea
-              id="q_note"
-              name="resolution_note"
-              rows="3"
-              placeholder="<?= $cValid === '0' ? 'Optional: explain why this report is marked invalid...' : 'Optional: add instructions or repair notes...' ?>"
-            ><?= htmlspecialchars($cNote, ENT_QUOTES, 'UTF-8') ?></textarea>
-          </div>
-
-          <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
-            <a href="ticket_detail.php?id=<?= (int) $activeTicket['id'] ?>" class="btn btn-secondary">Full detail page</a>
-            <button type="submit" class="btn btn-accent">Save changes</button>
-          </div>
-        </form>
-
-        <script>
-          (function () {
-            const validSelect = document.getElementById('q_valid');
-            const validGroup = document.getElementById('validFieldsGroup');
-            const notesGroup = document.getElementById('notesFieldGroup');
-            const noteLabel = document.getElementById('q_note_label');
-            const noteTextarea = document.getElementById('q_note');
-            const prioSelect = document.getElementById('q_priority');
-            const picSelect = document.getElementById('q_pic');
-            const statusSelect = document.getElementById('q_status');
-
-            function syncGateFields() {
-              if (!validSelect) return;
-              const val = validSelect.value;
-
-              if (val === '1') {
-                validGroup.style.display = 'block';
-                notesGroup.style.display = 'block';
-                prioSelect.required = true;
-                picSelect.required = true;
-                statusSelect.required = true;
-                noteLabel.textContent = 'Notes (Optional)';
-                noteTextarea.placeholder = 'Optional: add instructions or repair notes...';
-              } else if (val === '0') {
-                validGroup.style.display = 'none';
-                notesGroup.style.display = 'block';
-                prioSelect.required = false;
-                picSelect.required = false;
-                statusSelect.required = false;
-                noteLabel.textContent = 'Rejection Notes (Optional)';
-                noteTextarea.placeholder = 'Optional: explain why this report is marked invalid...';
-              } else {
-                validGroup.style.display = 'none';
-                notesGroup.style.display = 'none';
-                prioSelect.required = false;
-                picSelect.required = false;
-                statusSelect.required = false;
-              }
-            }
-
-            if (validSelect) {
-              validSelect.addEventListener('change', syncGateFields);
-              syncGateFields();
-            }
-          })();
-        </script>
+        </nav>
       <?php endif; ?>
-    </div>
+
+      <script>
+        // Only one request open at a time.
+        (function () {
+          var list = document.getElementById('consoleTicketList');
+          if (!list) return;
+          list.addEventListener('toggle', function (e) {
+            if (!e.target.open) return;
+            list.querySelectorAll('details[open]').forEach(function (d) { if (d !== e.target) d.open = false; });
+          }, true);
+        })();
+      </script>
+    <?php endif; ?>
   </div>
 <?php endif; ?>
 

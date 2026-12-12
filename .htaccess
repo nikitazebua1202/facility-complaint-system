@@ -1,0 +1,13 @@
+# Used only when the web server's document root is the PROJECT folder (e.g. XAMPP htdocs/campusops,
+# shared hosting public_html). Best practice is to point the document root at /public instead.
+Options -Indexes
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  # Never serve project internals, even if someone guesses the path.
+  RewriteRule ^(config|includes|database|\.github|\.git)(/|$) - [F,L]
+  RewriteRule ^\.(env|git) - [F,L]
+  RewriteRule \.(sql|md|yml|yaml|example|lock|json)$ - [F,L]
+  # Everything else is served from /public.
+  RewriteRule ^public/ - [L]
+  RewriteRule ^(.*)$ public/$1 [L]
+</IfModule>

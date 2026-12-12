@@ -6,23 +6,16 @@ require_once __DIR__ . '/../includes/auth.php';
 require_once __DIR__ . '/../includes/layout.php';
 
 $user = require_login($pdo);
-$role = (string) ($user['role'] ?? 'student');
+$role = (string) ($user['role'] ?? 'reporter');
 
-if (!in_array($role, ['student', 'lecturer', 'staff'], true)) {
+if (!is_reporter_role($role)) {
     header('Location: index.php');
     exit;
 }
 
 $errors = [];
 
-$categories = [
-    'General',
-    'Electrical / AC',
-    'Plumbing',
-    'Furniture',
-    'IT / Network',
-    'Cleaning / Safety',
-];
+$categories = ticket_categories();
 
 $title = '';
 $location = '';
@@ -69,6 +62,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($errCode === UPLOAD_ERR_NO_FILE) {
                 continue;
             }
+            if ($errCode === UPLOAD_ERR_INI_SIZE || $errCode === UPLOAD_ERR_FORM_SIZE) {
+                $errors[] = 'A photo is larger than the server upload limit (' . ini_get('upload_max_filesize') . ').';
+                continue;
+            }
             if ($errCode !== UPLOAD_ERR_OK) {
                 $errors[] = 'One of the photos failed to upload. Please try again.';
                 continue;
@@ -93,6 +90,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'tmp_name'  => $tmpPath,
                 'orig_name' => $origName,
                 'ext'       => $allowedPhotoMimes[$mime],
+                'size'      => $size,
             ];
         }
     }
@@ -117,8 +115,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $vOrig = (string) ($_FILES['video']['name'] ?? 'video');
         $vSize = (int) ($_FILES['video']['size'] ?? 0);
 
-        if ($vErr !== UPLOAD_ERR_OK) {
-            $errors[] = 'Video upload failed (file may exceed server upload limit).';
+        if ($vErr === UPLOAD_ERR_INI_SIZE || $vErr === UPLOAD_ERR_FORM_SIZE) {
+            $errors[] = 'The video is larger than the server upload limit (' . ini_get('upload_max_filesize') . ').';
+        } elseif ($vErr !== UPLOAD_ERR_OK) {
+            $errors[] = 'Video upload failed. Please try again.';
         } elseif ($vSize > 25 * 1024 * 1024) {
             $errors[] = 'Video must be 25 MB or smaller.';
         } else {
@@ -131,6 +131,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'tmp_name'  => $vTmp,
                     'orig_name' => $vOrig,
                     'ext'       => $allowedVideoMimes[$vMime],
+                    'size'      => $vSize,
                 ];
             }
         }
@@ -138,11 +139,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if (empty($errors)) {
         $uploadDir = __DIR__ . '/uploads/tickets';
-        if (!is_dir($uploadDir)) {
-            mkdir($uploadDir, 0775, true);
+        if (!is_dir($uploadDir) && !@mkdir($uploadDir, 0775, true) && !is_dir($uploadDir)) {
+            error_log('[CampusOps] Cannot create upload directory: ' . $uploadDir);
         }
+        if (!is_dir($uploadDir) || !is_writable($uploadDir)) {
+            error_log('[CampusOps] Upload directory is not writable: ' . $uploadDir);
+            $errors[] = 'The server cannot store uploaded files right now. Please contact the administrator.';
+        }
+    }
 
-        $ticketCode = 'TCK-' . date('Ymd') . '-' . str_pad((string) random_int(1, 9999), 4, '0', STR_PAD_LEFT);
+    if (empty($errors)) {
         $savedFiles = [];
 
         try {
@@ -152,20 +158,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'INSERT INTO tickets (ticket_code, reporter_id, title, location, category, description, status)
                  VALUES (:ticket_code, :reporter_id, :title, :location, :category, :description, :status)'
             );
-            $stmt->execute([
-                'ticket_code' => $ticketCode,
-                'reporter_id' => (int) $user['id'],
-                'title'       => $title,
-                'location'    => $location,
-                'category'    => $category,
-                'description' => $description,
-                'status'      => 'Open',
-            ]);
 
-            $newId = (int) $pdo->lastInsertId();
+            // Sequential per-day code (TCK-YYYYMMDD-0001). Retry if two users submit at the same moment.
+            $prefix = 'TCK-' . date('Ymd') . '-';
+            $newId = 0;
+            for ($attempt = 1; $attempt <= 5 && $newId === 0; $attempt++) {
+                $seqStmt = $pdo->prepare(
+                    'SELECT COALESCE(MAX(CAST(SUBSTRING(ticket_code, :from) AS UNSIGNED)), 0) + 1
+                     FROM tickets WHERE ticket_code LIKE :like'
+                );
+                $seqStmt->execute(['from' => strlen($prefix) + 1, 'like' => $prefix . '%']);
+                $ticketCode = $prefix . str_pad((string) (int) $seqStmt->fetchColumn(), 4, '0', STR_PAD_LEFT);
+                try {
+                    $stmt->execute([
+                        'ticket_code' => $ticketCode,
+                        'reporter_id' => (int) $user['id'],
+                        'title'       => $title,
+                        'location'    => $location,
+                        'category'    => $category,
+                        'description' => $description,
+                        'status'      => 'Open',
+                    ]);
+                    $newId = (int) $pdo->lastInsertId();
+                } catch (PDOException $dup) {
+                    if (($dup->errorInfo[1] ?? 0) !== 1062 || $attempt === 5) {
+                        throw $dup;
+                    }
+                    usleep(random_int(10000, 60000));
+                }
+            }
             $attStmt = $pdo->prepare(
-                'INSERT INTO ticket_attachments (ticket_id, media_type, file_path, original_name)
-                 VALUES (:ticket_id, :media_type, :file_path, :original_name)'
+                'INSERT INTO ticket_attachments (ticket_id, media_type, file_path, original_name, file_size)
+                 VALUES (:ticket_id, :media_type, :file_path, :original_name, :file_size)'
             );
 
             foreach ($validPhotos as $idx => $p) {
@@ -182,6 +206,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'media_type'    => 'photo',
                     'file_path'     => $relPath,
                     'original_name' => $p['orig_name'],
+                    'file_size'     => (int) $p['size'],
                 ]);
             }
 
@@ -199,13 +224,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'media_type'    => 'video',
                     'file_path'     => $vRelPath,
                     'original_name' => $validVideo['orig_name'],
+                    'file_size'     => (int) $validVideo['size'],
                 ]);
             }
+
+            log_ticket_event($pdo, $newId, (int) $user['id'], 'created');
 
             $pdo->commit();
             header('Location: ticket_detail.php?id=' . $newId . '&created=1');
             exit;
         } catch (Throwable $e) {
+            error_log('[CampusOps] ticket_create failed: ' . $e->getMessage());
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
             }
@@ -237,6 +266,7 @@ render_header('Create Facility Report', $user, true, 'my');
   <?php endif; ?>
 
   <form method="POST" action="" enctype="multipart/form-data">
+    <?= csrf_field() ?>
     <div class="form-group">
       <label for="title">Issue Title *</label>
       <input

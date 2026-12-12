@@ -1,0 +1,21 @@
+Options -Indexes
+DirectoryIndex index.php
+
+# Allow the photo/video limits the app advertises (8 MB per photo x3 + 25 MB video).
+<IfModule mod_php.c>
+  php_value upload_max_filesize 30M
+  php_value post_max_size 64M
+  php_value max_file_uploads 10
+</IfModule>
+<IfModule mod_php7.c>
+  php_value upload_max_filesize 30M
+  php_value post_max_size 64M
+</IfModule>
+<IfModule mod_php8.c>
+  php_value upload_max_filesize 30M
+  php_value post_max_size 64M
+</IfModule>
+
+<FilesMatch "^\.">
+  Require all denied
+</FilesMatch>

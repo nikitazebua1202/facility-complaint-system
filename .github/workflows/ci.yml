@@ -1,43 +1,69 @@
-name: CI — PHP Build & Lint Check
+name: CI — PHP Build, Schema & Smoke Test
 
 on:
   push:
-    branches:
-      - develop
-      - main
+    branches: [develop, main]
   pull_request:
-    branches:
-      - develop
-      - main
+    branches: [develop, main]
 
 jobs:
-  build-and-lint:
+  build-and-test:
     runs-on: ubuntu-latest
 
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: campusops_db
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=10s --health-timeout=5s --health-retries=10
+
+    env:
+      APP_ENV: local
+      DB_HOST: 127.0.0.1
+      DB_DATABASE: campusops_db
+      DB_USERNAME: root
+      DB_PASSWORD: root
+
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
         with:
           php-version: "8.2"
+          extensions: pdo_mysql, mbstring, fileinfo
 
-      - name: Validate SQL & PHP syntax check
-        run: |
-          test -f database/schema.sql && echo "schema.sql found"
-          find . -maxdepth 4 -type f -name "*.php" -print0 | xargs -0 -n1 php -l
+      - name: PHP syntax check (all files)
+        run: find . -type f -name "*.php" -not -path "./vendor/*" -print0 | xargs -0 -n1 php -l
 
-      - name: Smoke check PHP built-in server
+      - name: Import schema and run migration (must be idempotent)
         run: |
-          if [ -d "public" ]; then
-            php -S 127.0.0.1:8000 -t public > /dev/null 2>&1 &
-            SERVER_PID=$!
-            sleep 2
-            kill -0 $SERVER_PID
-            kill $SERVER_PID
-            echo "CampusOps PHP server started cleanly."
-          else
-            echo "Public directory not found."
-            exit 1
-          fi
+          mysql -h 127.0.0.1 -uroot -proot campusops_db < database/schema.sql
+          php database/migrate.php
+          php database/migrate.php
+
+      - name: Verify ON DELETE CASCADE on attachments
+        run: |
+          mysql -h 127.0.0.1 -uroot -proot campusops_db -e "
+            INSERT INTO users(full_name,email,password_hash) VALUES('T','t@t.id','x');
+            INSERT INTO tickets(ticket_code,reporter_id,title,description,location) VALUES('TCK-T-0001',1,'t','d','l');
+            INSERT INTO ticket_attachments(ticket_id,media_type,file_path,original_name) VALUES(1,'photo','a.jpg','a.jpg');
+            DELETE FROM tickets WHERE id=1;"
+          test "$(mysql -N -h 127.0.0.1 -uroot -proot campusops_db -e 'SELECT COUNT(*) FROM ticket_attachments')" = "0"
+
+      - name: HTTP smoke test (pages, health check, protected export)
+        run: |
+          php -S 127.0.0.1:8000 -t public > /tmp/server.log 2>&1 &
+          sleep 2
+          for p in login.php register.php forgot_password.php health.php; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/$p)
+            echo "$p -> $code"; test "$code" = "200"
+          done
+          curl -s http://127.0.0.1:8000/health.php | grep -q '"status":"ok"'
+          code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/export_csv.php)
+          echo "export_csv.php (no login) -> $code"; test "$code" = "302"

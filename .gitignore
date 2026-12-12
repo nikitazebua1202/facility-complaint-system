@@ -9,6 +9,13 @@ logs/
 .env.*
 !.env.example
 
+# Database backups / dumps (contain real user data and password hashes).
+# Only the schema files in database/ are tracked.
+*.sql
+!database/schema.sql
+!database/create_database.sql
+*.sql.gz
+
 # PHP & Composer dependencies (if added later)
 vendor/
 composer.phar

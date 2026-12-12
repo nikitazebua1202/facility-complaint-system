@@ -21,14 +21,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if ($email === '' || $password === '') {
         $errors[] = 'Email and password are required.';
+    } elseif (throttle_blocked($pdo, 'login', $email)) {
+        $errors[] = 'Too many failed login attempts. Please wait 15 minutes and try again.';
     } else {
         $stmt = $pdo->prepare('SELECT id, password_hash FROM users WHERE email = :email LIMIT 1');
         $stmt->execute(['email' => $email]);
         $userRow = $stmt->fetch();
 
         if (!$userRow || !password_verify($password, $userRow['password_hash'])) {
+            throttle_fail($pdo, 'login', $email);
             $errors[] = 'Invalid email or password.';
         } else {
+            throttle_clear($pdo, 'login', $email);
             session_regenerate_id(true);
             $_SESSION['user_id'] = (int) $userRow['id'];
             header('Location: index.php');
@@ -63,6 +67,7 @@ render_header('Login', null, false);
   <?php endif; ?>
 
   <form method="POST" action="">
+    <?= csrf_field() ?>
     <div class="form-group">
       <label for="email">Email</label>
       <input type="email" id="email" name="email" value="<?= htmlspecialchars($email, ENT_QUOTES, 'UTF-8') ?>" required>

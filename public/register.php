@@ -14,17 +14,16 @@ if ($existingUser) {
 $errors = [];
 $fullName = '';
 $email = '';
-$role = '';
 $phone = '';
 
-$allowedRoles = ['student', 'lecturer', 'staff', 'facilities_staff', 'field_technician'];
+// Everyone who registers becomes a Reporter (no role to choose).
+// Facilities Staff and Field Technician accounts are created by Facilities Staff in Manage users.
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $fullName = trim((string) ($_POST['full_name'] ?? ''));
     $email = trim((string) ($_POST['email'] ?? ''));
     $password = (string) ($_POST['password'] ?? '');
     $confirmPassword = (string) ($_POST['confirm_password'] ?? '');
-    $role = trim((string) ($_POST['role'] ?? ''));
     $phone = trim((string) ($_POST['phone'] ?? ''));
 
     if ($fullName === '') {
@@ -32,9 +31,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
     if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
         $errors[] = 'Please enter a valid email address.';
-    }
-    if ($role === '' || !in_array($role, $allowedRoles, true)) {
-        $errors[] = 'Please select an account role.';
     }
     if (strlen($password) < 6) {
         $errors[] = 'Password must be at least 6 characters.';
@@ -57,16 +53,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'INSERT INTO users (full_name, email, password_hash, role, phone)
              VALUES (:full_name, :email, :password_hash, :role, :phone)'
         );
-        $insertStmt->execute([
-            'full_name' => $fullName,
-            'email' => $email,
-            'password_hash' => $passwordHash,
-            'role' => $role,
-            'phone' => $phone !== '' ? $phone : null,
-        ]);
-
-        header('Location: login.php?registered=1');
-        exit;
+        try {
+            $insertStmt->execute([
+                'full_name' => $fullName,
+                'email' => $email,
+                'password_hash' => $passwordHash,
+                'role' => 'reporter',
+                'phone' => $phone !== '' ? $phone : null,
+            ]);
+            header('Location: login.php?registered=1');
+            exit;
+        } catch (PDOException $e) {
+            if (($e->errorInfo[1] ?? 0) === 1062) {
+                $errors[] = 'Email is already registered.';
+            } else {
+                error_log('[CampusOps] register failed: ' . $e->getMessage());
+                $errors[] = 'Registration failed. Please try again later.';
+            }
+        }
     }
 }
 
@@ -78,6 +82,9 @@ render_header('Register', null, false);
   </div>
 
   <h2 style="margin-top: 0; text-align: center;">Account Registration</h2>
+  <p style="margin: -6px 0 16px; text-align: center; font-size: 13px; color: #5b6d80;">
+    For students, lecturers and campus staff. Your account is registered as a <strong>Reporter</strong>.
+  </p>
 
   <?php if (!empty($errors)): ?>
     <div class="alert-error">
@@ -88,6 +95,7 @@ render_header('Register', null, false);
   <?php endif; ?>
 
   <form method="POST" action="">
+    <?= csrf_field() ?>
     <div class="form-group">
       <label for="full_name">Full Name *</label>
       <input type="text" id="full_name" name="full_name" value="<?= htmlspecialchars($fullName, ENT_QUOTES, 'UTF-8') ?>" required>
@@ -96,24 +104,6 @@ render_header('Register', null, false);
     <div class="form-group">
       <label for="email">Email *</label>
       <input type="email" id="email" name="email" value="<?= htmlspecialchars($email, ENT_QUOTES, 'UTF-8') ?>" required>
-    </div>
-
-    <div class="form-group">
-      <label for="role">Account Role *</label>
-      <select
-        id="role"
-        name="role"
-        required
-        style="color: <?= $role === '' ? '#6b7280' : '#152232' ?>;"
-        onchange="this.style.color = this.value === '' ? '#6b7280' : '#152232';"
-      >
-        <option value="" disabled <?= $role === '' ? 'selected' : '' ?> style="color: #6b7280;">--Select Role--</option>
-        <option value="student" <?= $role === 'student' ? 'selected' : '' ?> style="color: #152232;">Student</option>
-        <option value="lecturer" <?= $role === 'lecturer' ? 'selected' : '' ?> style="color: #152232;">Lecturer</option>
-        <option value="staff" <?= $role === 'staff' ? 'selected' : '' ?> style="color: #152232;">Staff</option>
-        <option value="facilities_staff" <?= $role === 'facilities_staff' ? 'selected' : '' ?> style="color: #152232;">Facilities Staff</option>
-        <option value="field_technician" <?= $role === 'field_technician' ? 'selected' : '' ?> style="color: #152232;">Field Technician</option>
-      </select>
     </div>
 
     <div class="form-group">

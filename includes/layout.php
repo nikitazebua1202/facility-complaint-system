@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-function render_header(string $title, ?array $user = null, bool $showNav = true, string $activeTab = 'console', string $searchQuery = ''): void
+function render_header(string $title, ?array $user = null, bool $showNav = true, string $activeTab = 'console'): void
 {
     $safeTitle = htmlspecialchars($title, ENT_QUOTES, 'UTF-8');
     $baseUrl = rtrim(dirname($_SERVER['SCRIPT_NAME']), '/\\');
@@ -10,7 +10,7 @@ function render_header(string $title, ?array $user = null, bool $showNav = true,
     }
 
     $fullName = $user ? (string) ($user['full_name'] ?? 'User') : '';
-    $roleName = $user ? (string) ($user['role'] ?? 'student') : '';
+    $roleName = $user ? (string) ($user['role'] ?? 'reporter') : '';
     $initials = '';
     if ($fullName !== '') {
         $parts = preg_split('/\s+/', trim($fullName)) ?: [];
@@ -19,7 +19,7 @@ function render_header(string $title, ?array $user = null, bool $showNav = true,
         }
     }
 
-    $isReporter = in_array($roleName, ['student', 'lecturer', 'staff'], true);
+    $isReporter = is_reporter_role($roleName);
     $isFacilities = ($roleName === 'facilities_staff');
     $isTechnician = ($roleName === 'field_technician');
     ?>
@@ -147,35 +147,6 @@ function render_header(string $title, ?array $user = null, bool $showNav = true,
       border-left: 3px solid var(--brand-orange);
     }
 
-    .emergency-box {
-      background: var(--brand-orange-soft);
-      border: 1px solid #fdba74;
-      border-radius: 10px;
-      padding: 12px;
-      margin-bottom: 14px;
-    }
-    .emergency-title {
-      font-size: 12.5px;
-      font-weight: 700;
-      color: var(--brand-orange-hover);
-      margin-bottom: 4px;
-    }
-    .emergency-text {
-      font-size: 12px;
-      color: var(--text-muted);
-      line-height: 1.45;
-      margin-bottom: 8px;
-    }
-    .emergency-link {
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--brand-navy);
-      text-decoration: none;
-    }
-    .emergency-link:hover {
-      color: var(--brand-orange);
-      text-decoration: underline;
-    }
 
     .sidebar-footer {
       border-top: 1px solid var(--border-light);
@@ -280,21 +251,6 @@ function render_header(string $title, ?array $user = null, bool $showNav = true,
       font-weight: 700;
       color: var(--brand-navy);
       margin-top: 2px;
-    }
-    .topbar-right {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-    .search-input {
-      width: 240px;
-      padding: 8px 12px;
-      border: 1px solid var(--border-light);
-      border-radius: 8px;
-      font-size: 13px;
-      background: var(--bg-page);
-      color: var(--text-main);
     }
 
     .container {
@@ -432,7 +388,6 @@ function render_header(string $title, ?array $user = null, bool $showNav = true,
       .app-shell { flex-direction: column; height: auto; overflow: visible; }
       .sidebar { width: 100%; height: auto; overflow-y: visible; border-right: none; border-bottom: 1px solid var(--border-light); }
       .main-area { height: auto; overflow-y: visible; }
-      .search-input { width: 100%; }
     }
   </style>
 </head>
@@ -467,20 +422,18 @@ function render_header(string $title, ?array $user = null, bool $showNav = true,
           <a href="<?= $baseUrl ?>/index.php" class="nav-item <?= $activeTab === 'console' ? 'active' : '' ?>">
             <span>Facilities console</span>
           </a>
+          <a href="<?= $baseUrl ?>/index.php?view=tech" class="nav-item <?= $activeTab === 'tech' ? 'active' : '' ?>">
+            <span>Technician tasks</span>
+          </a>
+          <a href="<?= $baseUrl ?>/admin_users.php" class="nav-item <?= $activeTab === 'users' ? 'active' : '' ?>">
+            <span>Manage users</span>
+          </a>
         <?php elseif ($isTechnician): ?>
           <a href="<?= $baseUrl ?>/index.php" class="nav-item <?= $activeTab === 'tech' ? 'active' : '' ?>">
             <span>Technician tasks</span>
           </a>
         <?php endif; ?>
       </div>
-
-      <?php if ($isReporter): ?>
-        <div class="emergency-box">
-          <div class="emergency-title">Emergency issue?</div>
-          <div class="emergency-text">For gas, fire, or safety risks, call Campus Security.</div>
-          <a href="<?= $baseUrl ?>/ticket_create.php?category=Cleaning+%2F+Safety" class="emergency-link">Report safety issue &rarr;</a>
-        </div>
-      <?php endif; ?>
     </div>
 
     <div class="sidebar-footer">
@@ -494,7 +447,7 @@ function render_header(string $title, ?array $user = null, bool $showNav = true,
         </div>
         <div class="user-meta" title="<?= htmlspecialchars($fullName, ENT_QUOTES, 'UTF-8') ?>">
           <div class="user-name"><?= htmlspecialchars($fullName, ENT_QUOTES, 'UTF-8') ?></div>
-          <div class="user-role"><?= htmlspecialchars($roleName, ENT_QUOTES, 'UTF-8') ?></div>
+          <div class="user-role"><?= htmlspecialchars(role_label($roleName), ENT_QUOTES, 'UTF-8') ?></div>
         </div>
       </div>
       <div class="sidebar-actions">
@@ -509,17 +462,6 @@ function render_header(string $title, ?array $user = null, bool $showNav = true,
       <div>
         <div class="topbar-meta">Campus Facilities Unit</div>
         <div class="topbar-title"><?= $safeTitle ?></div>
-      </div>
-      <div class="topbar-right">
-        <form method="GET" action="<?= $baseUrl ?>/index.php" style="margin: 0;">
-          <input
-            type="text"
-            name="q"
-            class="search-input"
-            placeholder="Search tickets..."
-            value="<?= htmlspecialchars($searchQuery, ENT_QUOTES, 'UTF-8') ?>"
-          >
-        </form>
       </div>
     </header>
     <div class="container">

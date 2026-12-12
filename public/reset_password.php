@@ -33,7 +33,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if (empty($errors)) {
         $passwordHash = password_hash($newPassword, PASSWORD_DEFAULT);
-        $stmt = $pdo->prepare('UPDATE users SET password_hash = :password_hash WHERE id = :id');
+        // The user chose this password themselves, so a pending "temporary password" flag is cleared too.
+        $stmt = $pdo->prepare('UPDATE users SET password_hash = :password_hash, must_change_password = 0 WHERE id = :id');
         $stmt->execute([
             'password_hash' => $passwordHash,
             'id' => $resetUserId,
@@ -66,6 +67,7 @@ render_header('Reset Password', null, false);
   <?php endif; ?>
 
   <form method="POST" action="">
+    <?= csrf_field() ?>
     <div class="form-group">
       <label for="new_password">New Password (min. 6 characters) *</label>
       <input type="password" id="new_password" name="new_password" required>

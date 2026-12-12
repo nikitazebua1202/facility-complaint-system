@@ -25,8 +25,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $errors[] = 'Phone number is required.';
     }
 
+    if (empty($errors) && throttle_blocked($pdo, 'reset', $email)) {
+        $errors[] = 'Too many failed attempts. Please wait 15 minutes and try again.';
+    }
+
     if (empty($errors)) {
-        $stmt = $pdo->prepare('SELECT id, phone FROM users WHERE email = :email LIMIT 1');
+        $stmt = $pdo->prepare('SELECT id, phone, role FROM users WHERE email = :email LIMIT 1');
         $stmt->execute(['email' => $email]);
         $userRow = $stmt->fetch();
 
@@ -35,9 +39,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             ? (preg_replace('/\D+/', '', (string) $userRow['phone']) ?? '')
             : '';
 
-        if (!$userRow || $normalizedDbPhone === '' || $normalizedInputPhone !== $normalizedDbPhone) {
+        // Facilities Staff accounts (full administrator rights) cannot be recovered with the weak
+        // email+phone check; reset them with: php database/create_admin.php "Name" email "NewPassword"
+        if (!$userRow || is_console_role((string) $userRow['role']) || $normalizedDbPhone === '' || $normalizedInputPhone !== $normalizedDbPhone) {
+            throttle_fail($pdo, 'reset', $email);
             $errors[] = 'Email and phone number do not match our records.';
         } else {
+            throttle_clear($pdo, 'reset', $email);
             session_regenerate_id(true);
             $_SESSION['reset_user_id'] = (int) $userRow['id'];
             $_SESSION['reset_verified_at'] = time();
@@ -68,6 +76,7 @@ render_header('Forgot Password', null, false);
   <?php endif; ?>
 
   <form method="POST" action="">
+    <?= csrf_field() ?>
     <div class="form-group">
       <label for="email">Email *</label>
       <input type="email" id="email" name="email" value="<?= htmlspecialchars($email, ENT_QUOTES, 'UTF-8') ?>" required>

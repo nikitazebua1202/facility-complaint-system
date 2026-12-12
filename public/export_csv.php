@@ -46,21 +46,23 @@ $cell = static function ($value): string {
 
 $filename = 'campusops_tickets_' . date('Ymd_His') . '.csv';
 
-header('Content-Type: text/csv; charset=UTF-8');
+// Excel-friendly format: UTF-16LE with BOM and TAB separators. Excel opens it with every value
+// in its own column whatever the regional list separator is (comma or semicolon, e.g. Indonesia),
+// and keeps accented characters intact.
+header('Content-Type: text/csv; charset=UTF-16LE');
 header('Content-Disposition: attachment; filename="' . $filename . '"');
 header('Cache-Control: no-store');
 
-$out = fopen('php://output', 'w');
-fwrite($out, "\xEF\xBB\xBF"); // UTF-8 BOM so Excel shows accented characters correctly
+$buffer = fopen('php://temp', 'w+');
 
-fputcsv($out, [
+fputcsv($buffer, [
     'Ticket ID', 'Title', 'Building / Location', 'Category', 'Priority', 'Assigned PIC',
     'Status', 'Reporter', 'Submitted', 'Last Updated', 'Resolution Note',
-], ',', '"', '\\');
+], "\t", '"', '\\');
 
 while ($row = $stmt->fetch()) {
     $isDeleted = !empty($row['deleted_at']);
-    fputcsv($out, [
+    fputcsv($buffer, [
         $cell($row['ticket_code']),
         $cell($isDeleted ? '(deleted by reporter)' : $row['title']),
         $cell($row['location']),
@@ -72,8 +74,13 @@ while ($row = $stmt->fetch()) {
         $cell($row['created_at']),
         $cell($row['updated_at']),
         $cell($isDeleted ? '' : ($row['resolution_note'] ?? '')),
-    ], ',', '"', '\\');
+    ], "\t", '"', '\\');
 }
 
-fclose($out);
+rewind($buffer);
+$csv = (string) stream_get_contents($buffer);
+fclose($buffer);
+
+echo "\xFF\xFE"; // UTF-16LE byte order mark
+echo mb_convert_encoding($csv, 'UTF-16LE', 'UTF-8');
 exit;
